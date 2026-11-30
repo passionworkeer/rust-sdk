@@ -858,12 +858,18 @@ impl<C: StreamableHttpClient> StreamableHttpClientWorker<C> {
         sse_worker_rx: &mut tokio::sync::mpsc::Receiver<ServerJsonRpcMessage>,
         context: &mut super::worker::WorkerContext<Self>,
         pending_stream_response_ids: &mut HashSet<RequestId>,
+        tool_header_cache: &mut HashMap<String, Arc<JsonObject>>,
+        negotiated_version: &ProtocolVersion,
     ) -> Result<(), WorkerQuitReason<StreamableHttpError<C::Error>>> {
         loop {
             match sse_worker_rx.try_recv() {
-                Ok(message) => {
+                Ok(mut message) => {
                     let _ =
                         Self::clear_stream_response_pending(pending_stream_response_ids, &message);
+                    // Messages drained when a stream ends must populate the tool
+                    // header cache just like those handled by `Event::ServerMessage`;
+                    // otherwise a later tools/call omits its Mcp-Param-* headers.
+                    cache_tools_from_response(tool_header_cache, &mut message, negotiated_version);
                     context.send_to_handler(message).await?;
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
@@ -1436,6 +1442,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         Self::fail_pending_responses_except_retries(
@@ -1934,6 +1942,8 @@ impl<C: StreamableHttpClient> Worker for StreamableHttpClientWorker<C> {
                             &mut sse_worker_rx,
                             &mut context,
                             &mut pending_stream_response_ids,
+                            &mut tool_header_cache,
+                            &negotiated_version,
                         )
                         .await?;
                         let cancelled = request_stream_cancellations
@@ -2927,6 +2937,56 @@ mod tests {
                 .map(|tool| tool.name.as_ref())
                 .collect::<Vec<_>>(),
             vec!["legacy"]
+        );
+    }
+
+    /// Regression test for #1520: a `tools/list` reply that is still queued
+    /// when a POST stream ends is forwarded by `drain_queued_stream_messages`.
+    /// It must populate `tool_header_cache` exactly like the
+    /// `Event::ServerMessage` path does; otherwise a later `tools/call` omits
+    /// its `Mcp-Param-*` headers. On the unfixed code the cache stays empty.
+    #[tokio::test]
+    async fn drained_tools_list_reply_populates_tool_header_cache() {
+        use crate::transport::worker::WorkerContext;
+
+        type Worker = StreamableHttpClientWorker<StatelessReconnectClient>;
+
+        // Queue a tools/list response carrying a valid x-mcp-header annotation.
+        let (sse_tx, mut sse_rx) = tokio::sync::mpsc::channel(4);
+        let tool = tool(
+            "deploy",
+            json!({ "type": "string", "x-mcp-header": "Region" }),
+        );
+        let reply = ServerJsonRpcMessage::response(
+            ServerResult::ListToolsResult(ListToolsResult::with_all_items(vec![tool])),
+            NumberOrString::Number(1),
+        );
+        sse_tx.send(reply).await.expect("queue tools/list reply");
+
+        let (to_handler_tx, mut to_handler_rx) = tokio::sync::mpsc::channel(4);
+        let mut context = WorkerContext::<Worker>::for_test(to_handler_tx);
+        let mut pending = HashSet::new();
+        let mut cache: HashMap<String, Arc<JsonObject>> = HashMap::new();
+
+        Worker::drain_queued_stream_messages(
+            &mut sse_rx,
+            &mut context,
+            &mut pending,
+            &mut cache,
+            &ProtocolVersion::V_2026_07_28,
+        )
+        .await
+        .expect("drain succeeds");
+
+        // The reply is still forwarded to the handler (drain behaviour intact).
+        assert!(matches!(
+            to_handler_rx.recv().await,
+            Some(ServerJsonRpcMessage::Response(_))
+        ));
+        // ...and its tool header annotation was cached (the bug: cache empty).
+        assert!(
+            cache.contains_key("deploy"),
+            "a tools/list reply drained at stream end must populate the header cache"
         );
     }
 

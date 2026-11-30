@@ -338,6 +338,25 @@ impl<W: Worker> WorkerContext<W> {
             .await
             .ok_or(WorkerQuitReason::HandlerTerminated)
     }
+
+    /// Test-only constructor that wires `to_handler_tx` to a caller-owned
+    /// channel. The handler-to-worker queues are unused by helpers such as
+    /// `drain_queued_stream_messages`, which only forward messages to the
+    /// handler, so they are backed by inert channels here.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        to_handler_tx: tokio::sync::mpsc::Sender<RxJsonRpcMessage<W::Role>>,
+    ) -> Self {
+        let (_from_handler_tx, from_handler_rx) = tokio::sync::mpsc::channel(1);
+        let (_control_from_handler_tx, control_from_handler_rx) = tokio::sync::mpsc::channel(1);
+        Self {
+            to_handler_tx,
+            from_handler_rx,
+            control_from_handler_rx,
+            cancellation_token: CancellationToken::new(),
+            control_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl<W: Worker> Transport<W::Role> for WorkerTransport<W> {
