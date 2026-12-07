@@ -66,8 +66,11 @@ impl TaskContext {
     ///
     /// While at least one request is outstanding the task reports
     /// `input_required` from `tasks/get`, with all outstanding requests in
-    /// `inputRequests`. Keys must be unique over the lifetime of the task;
-    /// reusing a key returns an error.
+    /// `inputRequests`. Dropping the returned future before it resolves
+    /// withdraws the entry from `inputRequests` (so a polling client sees it
+    /// disappear on the next `tasks/get`), while keeping `key` consumed: keys
+    /// must be unique over the lifetime of the task, so a retry after a
+    /// timeout or `select!` branch must use a fresh key.
     pub async fn request_input(
         &self,
         key: impl Into<String>,
@@ -92,8 +95,15 @@ impl TaskContext {
             entry.pending_inputs.insert(key.clone(), (request, tx));
             entry.touch();
         }
+        let guard = PendingInputGuard {
+            task_id: self.task_id.clone(),
+            key,
+            inner: self.inner.clone(),
+        };
         // The sender is dropped when `tasks/cancel` clears pending inputs.
-        rx.await.map_err(|_| TaskExit::Cancelled)
+        let result = rx.await.map_err(|_| TaskExit::Cancelled);
+        drop(guard);
+        result
     }
 
     /// Update the task's human-readable status message.
@@ -142,6 +152,27 @@ impl TaskContext {
             if rx.changed().await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+/// Clears a pending input request when the `request_input` await is dropped
+/// before it resolves, so the task stops reporting `input_required`.
+struct PendingInputGuard {
+    task_id: String,
+    key: String,
+    inner: Arc<Mutex<TaskManagerInner>>,
+}
+
+impl Drop for PendingInputGuard {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.tasks.get_mut(&self.task_id)
+            && entry.pending_inputs.remove(&self.key).is_some()
+        {
+            entry.touch();
         }
     }
 }
@@ -993,5 +1024,76 @@ mod tests {
             }
         }
         panic!("task operation did not run");
+    }
+
+    #[tokio::test]
+    async fn dropped_input_request_returns_to_working() {
+        let manager = TaskManager::new();
+        let task = manager.spawn(TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                let request: InputRequest = serde_json::from_value(serde_json::json!({
+                    "method": "elicitation/create",
+                    "params": {
+                        "message": "Anything to add?",
+                        "requestedSchema": {"type": "object", "properties": {}}
+                    }
+                }))
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    ctx.request_input("ask-0", request.clone()),
+                )
+                .await;
+                let duplicate = ctx.request_input("ask-0", request).await;
+                assert!(
+                    matches!(duplicate, Err(TaskExit::Error(_))),
+                    "reusing a withdrawn key must still fail, got {duplicate:?}"
+                );
+                ctx.cancelled().await;
+                Err(TaskExit::Cancelled)
+            })
+        });
+
+        let mut saw_input_required = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let detailed = manager.get_task(&task.task_id).unwrap();
+            if let TaskPayload::InputRequired { input_requests } = &detailed.payload {
+                assert!(input_requests.contains_key("ask-0"));
+                saw_input_required = true;
+                break;
+            }
+        }
+        assert!(saw_input_required, "task never reached input_required");
+
+        let mut saw_working = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let detailed = manager.get_task(&task.task_id).unwrap();
+            if detailed.status() == TaskStatus::Working {
+                assert_eq!(detailed.payload, TaskPayload::Working);
+                saw_working = true;
+                break;
+            }
+        }
+        assert!(
+            saw_working,
+            "task did not return to working after the request await was dropped"
+        );
+
+        manager
+            .update_task(
+                &task.task_id,
+                [(
+                    "ask-0".to_string(),
+                    serde_json::json!({"action": "decline"}),
+                )],
+            )
+            .unwrap();
+        let after_late_update = manager.get_task(&task.task_id).unwrap();
+        assert_eq!(after_late_update.status(), TaskStatus::Working);
+        assert_eq!(after_late_update.payload, TaskPayload::Working);
+
+        manager.cancel_task(&task.task_id).unwrap();
     }
 }
